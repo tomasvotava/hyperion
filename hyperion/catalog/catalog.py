@@ -1,18 +1,21 @@
 """The data catalog."""
 
 import asyncio
+import contextvars
+import dataclasses
 import datetime
 import re
 import shutil
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, BinaryIO, ClassVar, Generic, TypeAlias, TypeVar, cast
 from uuid import uuid4
 
 from hyperion.adapters.serialization.avro import AvroSerializer, AvroStreamWriter
-from hyperion.asyncutils import AsyncTaskQueue, aiter_any
 from hyperion.dateutils import (
     TimeResolution,
     TimeResolutionUnit,
@@ -41,6 +44,9 @@ if TYPE_CHECKING:
 __all__ = ["AssetNotFoundError", "Catalog", "CatalogError"]
 
 logger = get_logger("catalog")
+
+DEFAULT_MAX_OPEN_WRITERS = 256
+_MAX_CONCURRENT_UPLOADS = 5
 
 RepartitionableAssetType: TypeAlias = FeatureAsset | DataLakeAsset
 RepartitionableAsset = TypeVar("RepartitionableAsset", bound=RepartitionableAssetType)
@@ -396,7 +402,7 @@ class Catalog:
             cache_file.seek(0)
             yield cache_file
 
-    def retrieve_asset(self, asset: AssetProtocol) -> Iterator[dict[str, Any]]:
+    def retrieve_asset(self, asset: AssetProtocol) -> Generator[dict[str, Any], None, None]:
         """Retrieve an asset based on its type and store config.
 
         Args:
@@ -526,6 +532,7 @@ class Catalog:
         granularity: TimeResolutionUnit,
         date_attribute: str = "timestamp",
         data: Iterable[dict[str, Any]] | None = None,
+        max_open_writers: int = DEFAULT_MAX_OPEN_WRITERS,
     ) -> None:
         """Repartition a data lake asset based on a time resolution unit.
 
@@ -536,9 +543,24 @@ class Catalog:
             granularity (TimeResolutionUnit): The time resolution unit to use.
             date_attribute (str, optional): The date attribute to use. Defaults to "timestamp".
             data (Iterable[dict[str, Any]], optional): The data to repartition. Defaults to None.
+            max_open_writers (int, optional): Maximum number of partition files kept open at once.
+                Defaults to 256.
         """
-        repartitioner = AssetRepartitioner(self, asset, granularity, date_attribute)
+        repartitioner = AssetRepartitioner(self, asset, granularity, date_attribute, max_open_writers)
         await repartitioner.repartition(data)
+
+
+@dataclasses.dataclass
+class _PartitionEntry(Generic[RepartitionableAsset]):
+    """Per-partition state used by :class:`AssetRepartitioner`.
+
+    ``path`` lives for the full repartition; ``open_handle`` is ``None`` while the
+    partition's writer is evicted.
+    """
+
+    asset: RepartitionableAsset
+    path: Path
+    open_handle: tuple[IO[bytes], AvroStreamWriter] | None = None
 
 
 class AssetRepartitioner(Generic[RepartitionableAsset]):
@@ -550,6 +572,7 @@ class AssetRepartitioner(Generic[RepartitionableAsset]):
         asset: RepartitionableAsset,
         granularity: TimeResolutionUnit,
         date_attribute: str = "timestamp",
+        max_open_writers: int = DEFAULT_MAX_OPEN_WRITERS,
     ) -> None:
         """Initialize the repartitioner.
 
@@ -558,22 +581,55 @@ class AssetRepartitioner(Generic[RepartitionableAsset]):
             asset (DataLakeAsset | FeatureAsset): The asset to repartition.
             granularity (TimeResolutionUnit): The time resolution unit to use.
             date_attribute (str, optional): The date attribute to use. Defaults to "timestamp".
+            max_open_writers (int, optional): Maximum number of partition files kept open at once.
+                Beyond it, the least recently used one is closed and reopened on its next write.
+                Defaults to 256.
         """
+        if max_open_writers < 1:
+            raise ValueError(f"max_open_writers must be >= 1, got {max_open_writers!r}.")
+
         self.catalog = catalog
         self.asset = asset
         self.granularity = granularity
         self.date_attribute = date_attribute
+        self.max_open_writers = max_open_writers
         self._partition_name = "date" if isinstance(self.asset, DataLakeAsset) else "timestamp"
 
-        self._state: dict[datetime.datetime, tuple[IO[bytes], RepartitionableAsset, AvroStreamWriter]] = {}
+        self._partitions: dict[datetime.datetime, _PartitionEntry[RepartitionableAsset]] = {}
+        self._open_lru: OrderedDict[datetime.datetime, None] = OrderedDict()
+        self._entered = False
+        self._stop = threading.Event()
 
-    def __enter__(self) -> None:
-        self._state = {}
+    def __enter__(self) -> "AssetRepartitioner[RepartitionableAsset]":
+        if self._entered:
+            raise RuntimeError("AssetRepartitioner context is not reentrant")
+        self._entered = True
+        self._stop.clear()
+        return self
 
     def __exit__(self, *args: Any) -> None:
-        for file, _, __ in self._state.values():
-            logger.info("Closing temporary file.", path=file.name)
-            file.close()
+        try:
+            for partition_date in list(self._open_lru):
+                try:
+                    self._close_partition(partition_date)
+                except Exception:
+                    logger.exception(
+                        "Failed to close partition writer during repartitioner exit.",
+                        partition_date=partition_date.isoformat(),
+                    )
+            self._open_lru.clear()
+            for partition_date, entry in self._partitions.items():
+                try:
+                    entry.path.unlink(missing_ok=True)
+                except Exception:
+                    logger.exception(
+                        "Failed to unlink partition tempfile during repartitioner exit.",
+                        partition_date=partition_date.isoformat(),
+                        path=entry.path.as_posix(),
+                    )
+            self._partitions.clear()
+        finally:
+            self._entered = False
 
     def _create_partition_asset(self, partition_date: datetime.datetime) -> RepartitionableAsset:
         if isinstance(self.asset, DataLakeAsset):
@@ -591,25 +647,78 @@ class AssetRepartitioner(Generic[RepartitionableAsset]):
             )
         raise TypeError(f"Unsupported asset type {type(self.asset)!r}.")
 
-    def _get_handler(
-        self, partition_date: datetime.datetime
-    ) -> tuple[IO[bytes], RepartitionableAsset, AvroStreamWriter]:
-        if partition_date in self._state:
-            return self._state[partition_date]
-        logger.info("Creating a new handler for partition date.", partition_date=partition_date.isoformat())
-        file = tempfile.NamedTemporaryFile("+wb")  # noqa: SIM115
-        logger.info(f"Partition will be temporarily stored in {file.name!r}.", path=file.name)
-        asset = self._create_partition_asset(partition_date)
-        writer = self.catalog._serializer.streaming_writer(
-            file, self.catalog.schema_store.get_asset_schema(asset), asset.to_metadata()
-        )
-        handler = (file, asset, writer)
-        self._state[partition_date] = handler
-        return handler
+    def _close_partition(self, partition_date: datetime.datetime) -> None:
+        """Flush and close the partition's writer, keeping its file on disk."""
+        entry = self._partitions[partition_date]
+        if entry.open_handle is None:
+            return
+        file, writer = entry.open_handle
+        try:
+            writer.dump()
+        finally:
+            file.close()
+            entry.open_handle = None
+
+    def _reopen_writer(self, entry: _PartitionEntry[RepartitionableAsset]) -> tuple[IO[bytes], AvroStreamWriter]:
+        # fastavro resumes the existing container only when the file is appendable *and* readable.
+        file = entry.path.open("a+b")
+        try:
+            writer = self.catalog._serializer.streaming_writer(
+                file,
+                self.catalog.schema_store.get_asset_schema(entry.asset),
+                entry.asset.to_metadata(),
+            )
+        except BaseException:
+            file.close()
+            raise
+        return file, writer
+
+    def _evict_lru_if_needed(self) -> None:
+        while len(self._open_lru) >= self.max_open_writers:
+            lru_date, _ = self._open_lru.popitem(last=False)
+            logger.debug("Evicting partition writer.", partition_date=lru_date.isoformat())
+            self._close_partition(lru_date)
+
+    def _get_writer(self, partition_date: datetime.datetime) -> AvroStreamWriter:
+        entry = self._partitions.get(partition_date)
+        if entry is not None and entry.open_handle is not None:
+            self._open_lru.move_to_end(partition_date)
+            return entry.open_handle[1]
+
+        self._evict_lru_if_needed()
+
+        if entry is None:
+            asset = self._create_partition_asset(partition_date)
+            tmp = tempfile.NamedTemporaryFile("w+b", delete=False)  # noqa: SIM115
+            tmp_file: IO[bytes] = cast(IO[bytes], tmp)
+            path = Path(tmp.name)
+            try:
+                writer = self.catalog._serializer.streaming_writer(
+                    tmp_file, self.catalog.schema_store.get_asset_schema(asset), asset.to_metadata()
+                )
+                entry = _PartitionEntry(asset=asset, path=path, open_handle=(tmp_file, writer))
+                self._partitions[partition_date] = entry
+                self._open_lru[partition_date] = None
+            except BaseException:
+                tmp_file.close()
+                path.unlink(missing_ok=True)
+                raise
+            logger.info(
+                "Created partition tempfile.",
+                partition_date=partition_date.isoformat(),
+                path=path.as_posix(),
+            )
+            return writer
+
+        entry.open_handle = self._reopen_writer(entry)
+        self._open_lru[partition_date] = None
+        return entry.open_handle[1]
 
     def _write_records(self, data: Iterable[dict[str, Any]]) -> None:
         """Drain ``data`` into per-partition streaming writers (blocking)."""
         for record in data:
+            if self._stop.is_set():
+                return
             timestamp = record.get(self.date_attribute)
             if not isinstance(timestamp, datetime.datetime):
                 raise ValueError(
@@ -617,8 +726,43 @@ class AssetRepartitioner(Generic[RepartitionableAsset]):
                     f"{self.date_attribute!r} - it is not a valid datetime."
                 )
             partition_date = truncate_datetime(timestamp, self.granularity)
-            _, __, writer = self._get_handler(partition_date)
+            writer = self._get_writer(partition_date)
             writer.write(record)
+
+    def _finalize_partitions(self) -> None:
+        """Flush and close every open writer, then raise the first failure, if any."""
+        errors: list[Exception] = []
+        for partition_date in list(self._open_lru):
+            try:
+                self._close_partition(partition_date)
+            except Exception as error:
+                logger.exception("Failed to flush partition writer.", partition_date=partition_date.isoformat())
+                errors.append(error)
+        self._open_lru.clear()
+        if errors:
+            raise errors[0]
+
+    async def _run_blocking(self, func: Callable[..., None], *args: Any) -> None:
+        """Run ``func`` in a thread; on cancellation, ask it to stop and wait for it before re-raising."""
+        # An executor future, unlike an ``asyncio.to_thread`` task, isn't cancelled by
+        # loop teardown, so ``done()`` really means the thread is finished.
+        context = contextvars.copy_context()
+        worker = asyncio.get_running_loop().run_in_executor(None, context.run, func, *args)
+        cancelled: asyncio.CancelledError | None = None
+        try:
+            while not worker.done():
+                try:
+                    await asyncio.wait({worker})
+                except asyncio.CancelledError as error:
+                    cancelled = error
+                    self._stop.set()
+            if cancelled is not None:
+                worker.exception()  # retrieved so asyncio doesn't report it as unhandled
+                raise cancelled
+            worker.result()
+        finally:
+            # Breaks the exception/frame cycle that would keep ``args`` alive until the next GC.
+            del cancelled, worker
 
     async def repartition(self, data: Iterable[dict[str, Any]] | None = None) -> None:
         """Repartition the asset.
@@ -626,18 +770,50 @@ class AssetRepartitioner(Generic[RepartitionableAsset]):
         This method reads the asset data, partitions it based on the date attribute and granularity,
         and uploads the partitioned data to the data lake bucket.
         If data is not provided, the asset is retrieved from the catalog.
+        Nothing is uploaded unless every partition was written completely. A failed upload cancels
+        the remaining ones. Cancellation takes effect once ``data`` yields its next record.
 
         Args:
             data (Iterable[dict[str, Any]], optional): The data to repartition. Defaults to None.
         """
-        data = data or self.catalog.retrieve_asset(self.asset)
+        if data:
+            await self._repartition(data)
+            return
+        with closing(self.catalog.retrieve_asset(self.asset)) as source:
+            await self._repartition(source)
+
+    async def _repartition(self, data: Iterable[dict[str, Any]]) -> None:
         with self:
-            await asyncio.to_thread(self._write_records, data)
+            await self._run_blocking(self._write_records, data)
+            await self._run_blocking(self._finalize_partitions)
             logger.info("Finished creating partitioned avro files.")
 
-            async with AsyncTaskQueue[None](maxsize=5) as queue:
-                async for file, asset, writer in aiter_any(self._state.values()):
-                    logger.info("Dumping and uploading asset from temporary file.", asset=asset, path=file.name)
-                    await asyncio.to_thread(writer.dump)
-                    file.seek(0)
-                    await queue.add_task(self.catalog._resolve_storage(asset).put_async(asset.get_path(), file))
+            slots = asyncio.Semaphore(_MAX_CONCURRENT_UPLOADS)
+            failure: Exception | None = None
+            try:
+                async with asyncio.TaskGroup() as uploads:
+                    for entry in self._partitions.values():
+                        # Acquired here, not in the task: some storages' ``put_async`` never suspends, so
+                        # this is the only point where a failure or cancellation can stop further uploads.
+                        await slots.acquire()
+                        uploads.create_task(self._upload_partition(entry, slots))
+            except ExceptionGroup as group:
+                failure = group.exceptions[0]
+            # Raised outside the handler so the error keeps its own cause and context.
+            if failure is not None:
+                raise failure
+
+    async def _upload_partition(self, entry: _PartitionEntry[RepartitionableAsset], slots: asyncio.Semaphore) -> None:
+        """Upload one partition file, then release the slot its caller acquired."""
+        try:
+            logger.info("Uploading partitioned avro file.", asset=entry.asset, path=entry.path.as_posix())
+            with entry.path.open("rb") as file:
+                await self.catalog._resolve_storage(entry.asset).put_async(entry.asset.get_path(), file)
+        except asyncio.CancelledError as error:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            # TaskGroup ignores cancelled children, so this partition would go missing silently.
+            raise CatalogError(f"Upload of {entry.asset!r} was cancelled by the storage.") from error
+        finally:
+            slots.release()
