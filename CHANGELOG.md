@@ -190,6 +190,36 @@ one project. Work through them in order:
   will see feature-store asset keys resolve to the corrected path (see *Catalog
   constructor change* above). Review any tooling that depended on the old path.
 
+## Unreleased — v2.0 (in progress)
+
+The v2.0 release is being assembled on the `v2.0` long-lived branch (see
+umbrella epic #193) and will land as one release PR once all waves are
+complete. Sections accumulate here per wave.
+
+### Wave 1 — resource & contract fixes
+
+#### Fix
+
+- **asyncutils**: handle plain callables in `aiter_any` (closes #203). The
+  signature advertised `Callable[[], Iterable[T] | AsyncIterable[T]]` but the
+  body only handled `isasyncgenfunction` / `isgeneratorfunction`, so a plain
+  `lambda: [1, 2, 3]` raised `TypeError`. One-hop callable branch added.
+- **catalog**: bound `AssetRepartitioner` open writers with an LRU (default
+  256, configurable via `max_open_writers` on `Catalog.repartition`), so a
+  5-year hourly repartition no longer holds ~43k file descriptors open; raise
+  on re-entered context instead of silently clobbering its state; remove
+  tempfiles when a repartition fails or is cancelled (closes #202).
+- **catalog**: a repartition uploads nothing unless every partition was
+  written completely, and a failed upload cancels the remaining ones.
+
+#### Perf
+
+- **catalog**: keep small avro payloads in memory instead of the
+  write-close-reopen disk round-trip (closes #201). New
+  `spool_threshold_bytes` Catalog kwarg (default 8 MiB); fastavro now writes
+  into a `tempfile.SpooledTemporaryFile` that stays in memory below the
+  threshold and rolls over to disk transparently during write.
+
 ## 1.0.2 (2026-05-20)
 
 ### Fix
