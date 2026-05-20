@@ -1,11 +1,15 @@
+import asyncio
 import datetime
 import io
 import json
 import re
 import tempfile
+import threading
+import time
 import types
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 from uuid import uuid4
 
 import boto3
@@ -16,7 +20,14 @@ from hyperion.adapters.serialization.avro import AvroSerializer, AvroStreamWrite
 from hyperion.adapters.storage.filesystem import FilesystemStorage
 from hyperion.adapters.storage.memory import MemoryStorage
 from hyperion.adapters.storage.s3 import S3Storage
-from hyperion.catalog.catalog import AssetNotFoundError, Catalog, PersistentStore, WritablePersistentStore
+from hyperion.catalog.catalog import (
+    AssetNotFoundError,
+    AssetRepartitioner,
+    Catalog,
+    CatalogError,
+    PersistentStore,
+    WritablePersistentStore,
+)
 from hyperion.catalog.schema import LocalSchemaStore
 from hyperion.dateutils import TimeResolution, assure_timezone, quantize_datetime, utcnow
 from hyperion.domain.assets import AssetProtocol, DataLakeAsset, FeatureAsset, PersistentStoreAsset
@@ -971,3 +982,493 @@ async def test_serialize_spool_round_trip_large(tmp_path: Path) -> None:
     catalog.store_asset(sync_asset, records, notify=False)
     assert set(tmp_root.iterdir()) - before == set()
     assert list(catalog.retrieve_asset(sync_asset)) == records
+
+
+class _OpenFdTracker:
+    """Counts currently-open tempfile fds that look like avro repartition tempfiles."""
+
+    @staticmethod
+    def count_open_repartition_tempfiles() -> int:
+        import tempfile as _tempfile
+
+        fd_root = Path("/proc/self/fd")
+        if not fd_root.exists():  # pragma: no cover - non-Linux
+            return -1
+        tempdir = _tempfile.gettempdir()
+        count = 0
+        for entry in fd_root.iterdir():
+            try:
+                target = entry.resolve(strict=False).as_posix()
+            except OSError:  # pragma: no cover - racing fd close
+                continue
+            if target.startswith(tempdir) and "tmp" in Path(target).name:
+                count += 1
+        return count
+
+
+class _FdRecordingStreamWriter:
+    """Wraps a real fastavro stream writer; records a max-open-fd watermark per write."""
+
+    def __init__(self, inner: AvroStreamWriter, owner: "_FdRecordingSerializer") -> None:
+        self._inner = inner
+        self._owner = owner
+
+    def write(self, record: dict[str, Any]) -> None:
+        current = _OpenFdTracker.count_open_repartition_tempfiles()
+        if current > self._owner.max_observed_open_fds:
+            self._owner.max_observed_open_fds = current
+        self._inner.write(record)
+
+    def dump(self) -> None:
+        self._inner.dump()
+
+
+class _FdRecordingSerializer(AvroSerializer):
+    """Watches how many repartition tempfiles are open during each per-record write."""
+
+    def __init__(self) -> None:
+        self.max_observed_open_fds = 0
+
+    def streaming_writer(self, fp: Any, schema: dict[str, Any], metadata: dict[str, str]) -> AvroStreamWriter:
+        return _FdRecordingStreamWriter(super().streaming_writer(fp, schema, metadata), self)
+
+
+class TestAssetRepartitionerHardening:
+    async def test_repartitioner_lru_evicts_when_over_max_open_writers(self, tmp_path: Path) -> None:
+        schema_dir = tmp_path / "schemas" / "data_lake"
+        schema_dir.mkdir(parents=True)
+        (schema_dir / "repart_lru.v1.avro.json").write_text(json.dumps(_TS_SCHEMA))
+
+        serializer = _FdRecordingSerializer()
+        catalog = Catalog(
+            storage=MemoryStorage(),
+            schema_store=LocalSchemaStore(tmp_path / "schemas"),
+            queue=InMemoryQueue(),
+            serializer=serializer,
+        )
+        day_one = datetime.datetime(2025, 1, 1, tzinfo=datetime.UTC)
+        records = [
+            {"id": "p1-a", "timestamp": datetime.datetime(2025, 1, 1, 8, tzinfo=datetime.UTC)},
+            {"id": "p2-a", "timestamp": datetime.datetime(2025, 1, 2, 8, tzinfo=datetime.UTC)},
+            {"id": "p3-a", "timestamp": datetime.datetime(2025, 1, 3, 8, tzinfo=datetime.UTC)},
+            {"id": "p1-b", "timestamp": datetime.datetime(2025, 1, 1, 9, tzinfo=datetime.UTC)},
+            {"id": "p2-b", "timestamp": datetime.datetime(2025, 1, 2, 9, tzinfo=datetime.UTC)},
+            {"id": "p3-b", "timestamp": datetime.datetime(2025, 1, 3, 9, tzinfo=datetime.UTC)},
+        ]
+        source_asset = DataLakeAsset("repart_lru", day_one)
+
+        repartitioner = AssetRepartitioner(catalog, source_asset, "d", "timestamp", max_open_writers=2)
+        await repartitioner.repartition(records)
+
+        assert serializer.max_observed_open_fds <= 2, (
+            f"LRU bound violated: observed {serializer.max_observed_open_fds} open tempfiles"
+        )
+        partitions = sorted(catalog.iter_datalake_partitions("repart_lru"), key=lambda asset: asset.date)
+        assert len(partitions) == 3
+        ids_per_partition = [{row["id"] for row in catalog.retrieve_asset(p)} for p in partitions]
+        assert ids_per_partition == [{"p1-a", "p1-b"}, {"p2-a", "p2-b"}, {"p3-a", "p3-b"}]
+
+    def test_repartitioner_reentry_raises(self, tmp_path: Path) -> None:
+        schema_dir = tmp_path / "schemas" / "data_lake"
+        schema_dir.mkdir(parents=True)
+        (schema_dir / "repart_reentry.v1.avro.json").write_text(json.dumps(_TS_SCHEMA))
+
+        catalog = Catalog(
+            storage=MemoryStorage(),
+            schema_store=LocalSchemaStore(tmp_path / "schemas"),
+            queue=InMemoryQueue(),
+        )
+        asset = DataLakeAsset("repart_reentry", datetime.datetime(2025, 1, 1, tzinfo=datetime.UTC))
+        repartitioner = AssetRepartitioner(catalog, asset, "d", "timestamp")
+
+        with repartitioner, pytest.raises(RuntimeError, match="not reentrant"):
+            repartitioner.__enter__()
+
+        # Once the context exits cleanly, a fresh `with` is allowed.
+        with repartitioner:
+            pass
+
+    def test_repartitioner_baseexception_cleanup_in_get_handler(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import tempfile as _tempfile
+
+        schema_dir = tmp_path / "schemas" / "data_lake"
+        schema_dir.mkdir(parents=True)
+        (schema_dir / "repart_be.v1.avro.json").write_text(json.dumps(_TS_SCHEMA))
+
+        catalog = Catalog(
+            storage=MemoryStorage(),
+            schema_store=LocalSchemaStore(tmp_path / "schemas"),
+            queue=InMemoryQueue(),
+        )
+        source_asset = DataLakeAsset("repart_be", datetime.datetime(2025, 1, 1, tzinfo=datetime.UTC))
+        repartitioner = AssetRepartitioner(catalog, source_asset, "d", "timestamp")
+
+        tmp_root = Path(_tempfile.gettempdir())
+        tempfiles_before = set(tmp_root.iterdir())
+
+        boom_calls = {"n": 0}
+        real_streaming_writer = catalog._serializer.streaming_writer
+
+        def exploding_streaming_writer(*args: Any, **kwargs: Any) -> Any:
+            boom_calls["n"] += 1
+            raise KeyboardInterrupt("simulated SIGINT after NamedTemporaryFile() and before insert")
+
+        monkeypatch.setattr(catalog._serializer, "streaming_writer", exploding_streaming_writer)
+
+        with repartitioner:
+            with pytest.raises(KeyboardInterrupt):
+                repartitioner._get_writer(datetime.datetime(2025, 1, 1, tzinfo=datetime.UTC))
+            # Reinstate the real writer so __exit__ doesn't double-fault on already-clean state.
+            monkeypatch.setattr(catalog._serializer, "streaming_writer", real_streaming_writer)
+
+        assert boom_calls["n"] == 1
+        # No partition state was inserted, nothing to leak.
+        assert repartitioner._partitions == {}
+        assert not repartitioner._open_lru
+        leaked = set(tmp_root.iterdir()) - tempfiles_before
+        assert leaked == set(), f"BaseException path leaked tempfile(s): {leaked!r}"
+
+    async def test_repartitioner_round_trip_after_eviction(self, tmp_path: Path) -> None:
+        schema_dir = tmp_path / "schemas" / "data_lake"
+        schema_dir.mkdir(parents=True)
+        (schema_dir / "repart_rt.v1.avro.json").write_text(json.dumps(_TS_SCHEMA))
+
+        catalog = Catalog(
+            storage=MemoryStorage(),
+            schema_store=LocalSchemaStore(tmp_path / "schemas"),
+            queue=InMemoryQueue(),
+        )
+        day_one = datetime.datetime(2025, 1, 1, tzinfo=datetime.UTC)
+        records = [
+            {"id": "a1", "timestamp": datetime.datetime(2025, 1, 1, 1, tzinfo=datetime.UTC)},
+            {"id": "a2", "timestamp": datetime.datetime(2025, 1, 1, 2, tzinfo=datetime.UTC)},
+            {"id": "b1", "timestamp": datetime.datetime(2025, 1, 2, 1, tzinfo=datetime.UTC)},
+            # The next write to partition A must reopen its file after eviction by B.
+            {"id": "a3", "timestamp": datetime.datetime(2025, 1, 1, 3, tzinfo=datetime.UTC)},
+            {"id": "b2", "timestamp": datetime.datetime(2025, 1, 2, 2, tzinfo=datetime.UTC)},
+            {"id": "a4", "timestamp": datetime.datetime(2025, 1, 1, 4, tzinfo=datetime.UTC)},
+        ]
+        source_asset = DataLakeAsset("repart_rt", day_one)
+
+        repartitioner = AssetRepartitioner(catalog, source_asset, "d", "timestamp", max_open_writers=1)
+        await repartitioner.repartition(records)
+
+        partitions = sorted(catalog.iter_datalake_partitions("repart_rt"), key=lambda asset: asset.date)
+        assert [p.date for p in partitions] == [
+            datetime.datetime(2025, 1, 1, tzinfo=datetime.UTC),
+            datetime.datetime(2025, 1, 2, tzinfo=datetime.UTC),
+        ]
+        a_rows = {row["id"] for row in catalog.retrieve_asset(partitions[0])}
+        b_rows = {row["id"] for row in catalog.retrieve_asset(partitions[1])}
+        assert a_rows == {"a1", "a2", "a3", "a4"}
+        assert b_rows == {"b1", "b2"}
+
+    async def test_failed_flush_raises_uploads_nothing_and_cleans_up(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        serializer = _FailingFlushSerializer()
+        catalog, source_asset, partition_dir = _repartition_setup(tmp_path, monkeypatch, serializer)
+        days = [datetime.datetime(2025, 1, day, tzinfo=datetime.UTC) for day in (1, 2, 3)]
+
+        with pytest.raises(OSError, match="simulated disk failure"):
+            await catalog.repartition(source_asset, "d", data=[{"id": "x", "timestamp": day} for day in days])
+
+        assert serializer.dumps == 3, "every partition must be closed even though the first one failed"
+        assert list(catalog.iter_datalake_partitions(source_asset.name)) == []
+        assert list(partition_dir.iterdir()) == []
+
+    async def test_cancellation_stops_the_writer_thread_and_cleans_up(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        catalog, source_asset, partition_dir = _repartition_setup(tmp_path, monkeypatch, AvroSerializer())
+        started, release = threading.Event(), threading.Event()
+        produced = 0
+
+        def records() -> Iterator[dict[str, Any]]:
+            nonlocal produced
+            for day in range(1, 11):
+                produced += 1
+                yield {"id": str(day), "timestamp": datetime.datetime(2025, 1, day, tzinfo=datetime.UTC)}
+                if day == 2:
+                    started.set()
+                    release.wait(timeout=10)
+
+        task = asyncio.create_task(catalog.repartition(source_asset, "d", data=records()))
+        assert await asyncio.to_thread(started.wait, 10)
+        # The second cancel arrives while the first is still waiting for the thread.
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0.01)
+        assert not task.done(), "cleanup must wait for the writer thread"
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert produced == 3
+        assert list(catalog.iter_datalake_partitions(source_asset.name)) == []
+        assert list(partition_dir.iterdir()) == []
+
+    @pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "failed"])
+    async def test_interrupted_repartition_releases_its_own_source(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+    ) -> None:
+        serializer = _GatedWriteSerializer(fail=not cancel)
+        catalog, source_asset, temp_dir = _repartition_setup(tmp_path, monkeypatch, serializer)
+        rows = [{"id": str(day), "timestamp": datetime.datetime(2025, 1, day, tzinfo=datetime.UTC)} for day in (2, 3)]
+        catalog.store_asset(source_asset, rows, notify=False)
+
+        task = asyncio.create_task(catalog.repartition(source_asset, "d"))
+        assert await asyncio.to_thread(serializer.writing.wait, 10)
+        if cancel:
+            task.cancel()
+            await asyncio.sleep(0.01)
+        serializer.release.set()
+        with pytest.raises(asyncio.CancelledError if cancel else OSError):
+            await task
+
+        assert list(temp_dir.iterdir()) == []
+
+    async def test_cancellation_while_flushing_waits_for_the_thread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        serializer = _GatedFlushSerializer()
+        catalog, source_asset, partition_dir = _repartition_setup(tmp_path, monkeypatch, serializer)
+
+        task = asyncio.create_task(catalog.repartition(source_asset, "d", data=_one_row_per_day(3)))
+        assert await asyncio.to_thread(serializer.flushing.wait, 10)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        assert not task.done()
+        serializer.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert list(catalog.iter_datalake_partitions(source_asset.name)) == []
+        assert list(partition_dir.iterdir()) == []
+
+    def test_loop_teardown_waits_for_the_writer_thread(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        serializer = _SlowOpenSerializer()
+        catalog, source_asset, partition_dir = _repartition_setup(tmp_path, monkeypatch, serializer)
+
+        async def main() -> asyncio.Task[None]:
+            task = asyncio.create_task(catalog.repartition(source_asset, "d", data=_one_row_per_day(3)))
+            await asyncio.to_thread(serializer.opening.wait, 10)
+            return task
+
+        assert asyncio.run(main()).cancelled()
+        assert list(partition_dir.iterdir()) == []
+
+    async def test_repartitioner_is_reusable_after_cancellation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        serializer = _GatedWriteSerializer(fail=False)
+        catalog, source_asset, _ = _repartition_setup(tmp_path, monkeypatch, serializer)
+        repartitioner = AssetRepartitioner(catalog, source_asset, "d")
+
+        task = asyncio.create_task(repartitioner.repartition(_one_row_per_day(3)))
+        assert await asyncio.to_thread(serializer.writing.wait, 10)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        serializer.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        await repartitioner.repartition(_one_row_per_day(3))
+        assert len(list(catalog.iter_datalake_partitions(source_asset.name))) == 3
+
+    async def test_failed_upload_cancels_the_others_before_returning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        catalog, source_asset, partition_dir = _repartition_setup(tmp_path, monkeypatch, AvroSerializer())
+        running, finished = 0, 0
+
+        async def put_async(key: str, data: IO[bytes]) -> None:
+            nonlocal running, finished
+            running += 1
+            try:
+                if running == 3:
+                    raise OSError("simulated upload failure") from KeyError("root cause")
+                await asyncio.sleep(0.05)
+                finished += 1
+            finally:
+                running -= 1
+
+        monkeypatch.setattr(catalog._resolve_storage(source_asset), "put_async", put_async)
+        with pytest.raises(OSError, match="simulated upload failure") as error:
+            await catalog.repartition(source_asset, "d", data=_one_row_per_day(8))
+
+        assert isinstance(error.value.__cause__, KeyError)
+        assert (running, finished) == (0, 0)
+        assert list(partition_dir.iterdir()) == []
+
+    @pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "failed"])
+    async def test_uploads_stop_early_when_the_storage_never_suspends(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+    ) -> None:
+        catalog, source_asset, _ = _repartition_setup(tmp_path, monkeypatch, AvroSerializer())
+        attempts = 0
+
+        async def put_async(key: str, data: IO[bytes]) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 3:
+                if not cancel:
+                    raise OSError("simulated upload failure")
+                task.cancel()
+
+        monkeypatch.setattr(catalog._resolve_storage(source_asset), "put_async", put_async)
+        task = asyncio.create_task(catalog.repartition(source_asset, "d", data=_one_row_per_day(28)))
+        with pytest.raises(asyncio.CancelledError if cancel else OSError):
+            await task
+
+        assert attempts < 28
+
+    async def test_every_partition_is_uploaded_beyond_the_concurrency_limit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        catalog, source_asset, _ = _repartition_setup(tmp_path, monkeypatch, AvroSerializer())
+        async with asyncio.timeout(10):
+            await catalog.repartition(source_asset, "d", data=_one_row_per_day(12))
+        assert len(list(catalog.iter_datalake_partitions(source_asset.name))) == 12
+
+    async def test_upload_cancelled_by_the_storage_is_an_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        catalog, source_asset, _ = _repartition_setup(tmp_path, monkeypatch, AvroSerializer())
+
+        async def put_async(key: str, data: IO[bytes]) -> None:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(catalog._resolve_storage(source_asset), "put_async", put_async)
+        with pytest.raises(CatalogError):
+            await catalog.repartition(source_asset, "d", data=_one_row_per_day(2))
+
+    async def test_max_open_writers_must_be_positive(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        catalog, source_asset, _ = _repartition_setup(tmp_path, monkeypatch, AvroSerializer())
+        with pytest.raises(ValueError, match="max_open_writers"):
+            await catalog.repartition(source_asset, "d", data=_one_row_per_day(1), max_open_writers=0)
+
+    async def test_least_recently_used_writer_is_evicted(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        serializer = _CountingSerializer()
+        catalog, source_asset, _ = _repartition_setup(tmp_path, monkeypatch, serializer)
+        one, two, three = _one_row_per_day(3)
+        await catalog.repartition(source_asset, "d", data=[one, two, one, three, one], max_open_writers=2)
+        assert serializer.opened == 3, "the partition in constant use must not be reopened"
+
+
+def _one_row_per_day(days: int) -> list[dict[str, Any]]:
+    return [
+        {"id": str(day), "timestamp": datetime.datetime(2025, 1, day, tzinfo=datetime.UTC)}
+        for day in range(1, days + 1)
+    ]
+
+
+class _CountingSerializer(AvroSerializer):
+    def __init__(self) -> None:
+        self.opened = 0
+
+    def streaming_writer(self, fp: Any, schema: dict[str, Any], metadata: dict[str, str]) -> AvroStreamWriter:
+        self.opened += 1
+        return super().streaming_writer(fp, schema, metadata)
+
+
+class _SlowOpenSerializer(AvroSerializer):
+    def __init__(self) -> None:
+        self.opening = threading.Event()
+
+    def streaming_writer(self, fp: Any, schema: dict[str, Any], metadata: dict[str, str]) -> AvroStreamWriter:
+        self.opening.set()
+        time.sleep(0.2)
+        return super().streaming_writer(fp, schema, metadata)
+
+
+class _GatedWriter:
+    def __init__(self, inner: AvroStreamWriter, on_write: Callable[[], None], on_dump: Callable[[], None]) -> None:
+        self._inner = inner
+        self._on_write = on_write
+        self._on_dump = on_dump
+
+    def write(self, record: dict[str, Any]) -> None:
+        self._on_write()
+        self._inner.write(record)
+
+    def dump(self) -> None:
+        self._on_dump()
+        self._inner.dump()
+
+
+class _GatedWriteSerializer(AvroSerializer):
+    """Partition writes block until released, then optionally fail."""
+
+    def __init__(self, fail: bool) -> None:
+        self._fail = fail
+        self.writing, self.release = threading.Event(), threading.Event()
+
+    def _gate(self) -> None:
+        self.writing.set()
+        self.release.wait(timeout=10)
+        if self._fail:
+            raise OSError("simulated disk failure")
+
+    def streaming_writer(self, fp: Any, schema: dict[str, Any], metadata: dict[str, str]) -> AvroStreamWriter:
+        return _GatedWriter(super().streaming_writer(fp, schema, metadata), self._gate, lambda: None)
+
+
+class _GatedFlushSerializer(AvroSerializer):
+    """Partition flushes block until released."""
+
+    def __init__(self) -> None:
+        self.flushing, self.release = threading.Event(), threading.Event()
+
+    def _gate(self) -> None:
+        self.flushing.set()
+        self.release.wait(timeout=10)
+
+    def streaming_writer(self, fp: Any, schema: dict[str, Any], metadata: dict[str, str]) -> AvroStreamWriter:
+        return _GatedWriter(super().streaming_writer(fp, schema, metadata), lambda: None, self._gate)
+
+
+class _FailingFlushWriter:
+    def __init__(self, inner: AvroStreamWriter, owner: "_FailingFlushSerializer") -> None:
+        self._inner = inner
+        self._owner = owner
+
+    def write(self, record: dict[str, Any]) -> None:
+        self._inner.write(record)
+
+    def dump(self) -> None:
+        self._owner.dumps += 1
+        if self._owner.dumps == 1:
+            raise OSError("simulated disk failure")
+        self._inner.dump()
+
+
+class _FailingFlushSerializer(AvroSerializer):
+    """The first partition flushed fails; the others succeed."""
+
+    def __init__(self) -> None:
+        self.dumps = 0
+
+    def streaming_writer(self, fp: Any, schema: dict[str, Any], metadata: dict[str, str]) -> AvroStreamWriter:
+        return _FailingFlushWriter(super().streaming_writer(fp, schema, metadata), self)
+
+
+def _repartition_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, serializer: AvroSerializer
+) -> tuple[Catalog, DataLakeAsset, Path]:
+    """Return a catalog, a source asset, and the otherwise empty directory partition tempfiles go to."""
+    schema_dir = tmp_path / "schemas" / "data_lake"
+    schema_dir.mkdir(parents=True)
+    (schema_dir / "repart_fail.v1.avro.json").write_text(json.dumps(_TS_SCHEMA))
+    partition_dir = tmp_path / "partitions"
+    partition_dir.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(partition_dir))
+    catalog = Catalog(
+        storage=MemoryStorage(),
+        schema_store=LocalSchemaStore(tmp_path / "schemas"),
+        queue=InMemoryQueue(),
+        serializer=serializer,
+    )
+    return catalog, DataLakeAsset("repart_fail", datetime.datetime(2025, 1, 1, tzinfo=datetime.UTC)), partition_dir
