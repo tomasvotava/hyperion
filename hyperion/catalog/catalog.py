@@ -166,6 +166,7 @@ class Catalog:
     """
 
     _ASSET_TYPES: ClassVar[tuple[AssetType, ...]] = ("data_lake", "feature", "persistent_store")
+    DEFAULT_SPOOL_THRESHOLD_BYTES: ClassVar[int] = 8 * 1024 * 1024
 
     def __init__(
         self,
@@ -175,6 +176,7 @@ class Catalog:
         cache: "Cache | None" = None,
         schema_store: "SchemaStore | None" = None,
         serializer: AvroSerializer | None = None,
+        spool_threshold_bytes: int = DEFAULT_SPOOL_THRESHOLD_BYTES,
     ) -> None:
         """Initialize the catalog.
 
@@ -188,7 +190,12 @@ class Catalog:
             cache (Cache, optional): The cache to use for storing assets for quicker re-retrieval. Defaults to None.
             schema_store (SchemaStore, optional): The schema store. Defaults to ``SchemaStore.from_config()``.
             serializer (AvroSerializer, optional): The avro serializer. Defaults to a fresh ``AvroSerializer``.
+            spool_threshold_bytes (int, optional): Avro payloads up to this size are serialized
+                in memory; larger ones spill to a temporary file. Must be at least 1. Defaults to 8 MiB.
         """
+        if spool_threshold_bytes < 1:
+            raise ValueError(f"spool_threshold_bytes must be >= 1, got {spool_threshold_bytes!r}.")
+
         if isinstance(storage, Mapping):
             missing = [asset_type for asset_type in self._ASSET_TYPES if asset_type not in storage]
             if missing:
@@ -206,6 +213,7 @@ class Catalog:
             )
 
         self.schema_store = schema_store or SchemaStore.from_config()
+        self.spool_threshold_bytes = spool_threshold_bytes
 
     def _resolve_storage(self, asset: AssetProtocol | type[AssetProtocol]) -> StoragePort:
         try:
@@ -229,39 +237,39 @@ class Catalog:
 
     def _serialize_asset_to_tempfile(
         self, asset: AssetProtocol, data: Iterable[dict[str, Any]], schema_path: str | None = None
-    ) -> Path:
-        """Serialize ``data`` for ``asset`` into a closed temp file and return its path.
+    ) -> tempfile.SpooledTemporaryFile[bytes]:
+        """Serialize ``data`` for ``asset`` into a spooled tempfile, seeked to 0.
 
-        The caller owns the returned path and is responsible for deleting it.
+        The caller owns the returned handle and must close it.
         """
         schema = (
             self.schema_store.get_asset_schema(asset)
             if schema_path is None
             else self.schema_store.get_schema_from_path(schema_path)
         )
-        file = tempfile.NamedTemporaryFile("+wb", delete=False)  # noqa: SIM115
-        path = Path(file.name)
+        spool: tempfile.SpooledTemporaryFile[bytes] = tempfile.SpooledTemporaryFile(  # noqa: SIM115
+            max_size=self.spool_threshold_bytes, mode="w+b"
+        )
         try:
-            logger.info("Pouring asset into a temporary file.", asset=asset, file=path.as_posix())
-            self._serializer.write(file, schema, data, asset.to_metadata())
-            logger.info("Avro file was created successfully.", path=path.as_posix(), size=file.tell())
+            logger.info("Serializing asset into spooled tempfile.", asset=asset)
+            self._serializer.write(spool, schema, data, asset.to_metadata())
         except BaseException:
-            file.close()
-            path.unlink(missing_ok=True)
+            spool.close()
             raise
-        file.close()
-        return path
+        size = spool.tell()
+        spool.seek(0)
+        logger.info("Avro serialization complete.", asset=asset, size=size)
+        return spool
 
     @contextmanager
     def _prepare_asset_storage(
         self, asset: AssetProtocol, data: Iterable[dict[str, Any]], schema_path: str | None = None
     ) -> Iterator[IO[bytes]]:
-        path = self._serialize_asset_to_tempfile(asset, data, schema_path)
+        prepared = self._serialize_asset_to_tempfile(asset, data, schema_path)
         try:
-            with path.open("rb") as file:
-                yield file
+            yield prepared
         finally:
-            path.unlink(missing_ok=True)
+            prepared.close()
 
     async def store_asset_async(
         self, asset: AssetProtocol, data: Iterable[dict[str, Any]], notify: bool = True, schema_path: str | None = None
@@ -274,12 +282,11 @@ class Catalog:
             notify (bool, optional): Whether to send a notification. Defaults to True.
         """
         logger.info("Preparing asset storage.", asset=asset)
-        prepared_path = await asyncio.to_thread(self._serialize_asset_to_tempfile, asset, data, schema_path)
+        prepared = await asyncio.to_thread(self._serialize_asset_to_tempfile, asset, data, schema_path)
         try:
-            with prepared_path.open("rb") as file:
-                await self._resolve_storage(asset).put_async(asset.get_path(), file)
+            await self._resolve_storage(asset).put_async(asset.get_path(), prepared)
         finally:
-            prepared_path.unlink(missing_ok=True)
+            prepared.close()
         if notify:
             self._notify_asset_arrival(asset, schema_path=schema_path)
 
