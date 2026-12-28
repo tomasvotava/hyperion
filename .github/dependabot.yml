@@ -12,3 +12,18 @@ updates:
       - dependencies
     assignees:
       - tomasvotava
+  - package-ecosystem: "github-actions"
+    groups:
+      all:
+        patterns:
+          - "*"
+    # "/" covers only .github/workflows, not composite actions.
+    directories:
+      - "/"
+      - "/.github/actions/*"
+    schedule:
+      interval: "weekly"
+    labels:
+      - dependencies
+    assignees:
+      - tomasvotava
