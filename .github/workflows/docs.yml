@@ -35,8 +35,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
       - name: Install poetry
-        run: python -m pip install poetry
+        run: uv tool install poetry
       - name: Install docs dependencies
         run: poetry install --only docs
       - name: Build site (strict)
