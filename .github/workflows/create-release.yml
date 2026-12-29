@@ -36,11 +36,11 @@ jobs:
       - name: Get Current Version
         id: get_version
         run: |
-          VERSION=$(poetry version --short)
+          VERSION=$(uv version --short)
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
       - name: Build package
-        run: poetry build
+        run: uv build
 
       - name: Create and Push Tag
         run: |

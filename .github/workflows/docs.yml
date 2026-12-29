@@ -32,18 +32,14 @@ jobs:
         with:
           lfs: true
           fetch-depth: 0
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
       - uses: astral-sh/setup-uv@v10.4.2
         with:
+          python-version: "3.13"
           enable-cache: false
-      - name: Install poetry
-        run: uv tool install poetry
       - name: Install docs dependencies
-        run: poetry install --only docs
+        run: uv sync --locked --only-group docs
       - name: Build site (strict)
-        run: poetry run mkdocs build --strict --site-dir site
+        run: uv run --no-sync mkdocs build --strict --site-dir site
       - name: Upload Pages artifact
         if: github.ref == 'refs/heads/master'
         uses: actions/upload-pages-artifact@v5

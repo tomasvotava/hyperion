@@ -5,7 +5,7 @@
 ```bash
 pip install hyperion-sdk
 # or
-poetry add hyperion-sdk
+uv add hyperion-sdk
 ```
 
 As of `1.0.0` the default install is a slim **lite core**. Heavy backends are
@@ -37,17 +37,17 @@ Hyperion follows [Semantic Versioning](https://semver.org/), so pin to a
 compatible range to avoid breaking changes:
 
 ```bash
-poetry add 'hyperion-sdk[catalog]@^1.0.0'
+uv add 'hyperion-sdk[catalog]>=1.0.0,<2'
 ```
 
 ## Install from source
 
-Hyperion uses [Poetry](https://python-poetry.org/):
+Hyperion uses [uv](https://docs.astral.sh/uv/):
 
 ```bash
 git clone https://github.com/tomasvotava/hyperion.git
 cd hyperion
-poetry install
+uv sync
 ```
 
 !!! note "Upgrading from a pre-1.0 release?"
