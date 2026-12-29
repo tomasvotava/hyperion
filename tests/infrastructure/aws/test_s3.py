@@ -5,7 +5,7 @@ import boto3
 import botocore.exceptions
 import pytest
 
-from hyperion.asyncutils import AsyncTaskQueue, aiter_any
+from hyperion.asyncutils import TaskPool, aiter_any
 from hyperion.infrastructure.aws import S3Client
 
 TEST_BUCKET = "HYPERION_S3_TEST"
@@ -88,10 +88,10 @@ def test_s3_download_filelike() -> None:
 
 async def test_s3_multiupload() -> None:
     client = S3Client()
-    async with AsyncTaskQueue[None]() as queue:
+    async with TaskPool() as pool:
         async for file_id in aiter_any(range(MULTI_TEST_FILES_COUNT)):
             file = BytesIO(f"content of file {file_id}".encode())
-            await queue.add_task(client.upload_async(file, TEST_BUCKET, f"multitest/file-{file_id}.txt"))
+            await pool.spawn(client.upload_async(file, TEST_BUCKET, f"multitest/file-{file_id}.txt"))
     for file_id in range(MULTI_TEST_FILES_COUNT):
         assert client.download_as_string(TEST_BUCKET, f"multitest/file-{file_id}.txt") == f"content of file {file_id}"
 
