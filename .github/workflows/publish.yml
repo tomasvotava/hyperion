@@ -32,17 +32,17 @@ jobs:
       - name: Get current version and create dev version
         id: version
         run: |
-          CURRENT_VERSION=$(poetry version --short)
+          CURRENT_VERSION=$(uv version --short)
           TIMESTAMP=$(date +%s)
           DEV_VERSION="${CURRENT_VERSION}.dev${TIMESTAMP}"
           echo "Current version: $CURRENT_VERSION"
           echo "Development version: $DEV_VERSION"
           echo "current_version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
           echo "dev_version=$DEV_VERSION" >> $GITHUB_OUTPUT
-          poetry version $DEV_VERSION
+          uv version "$DEV_VERSION"
 
       - name: Build package
-        run: poetry build
+        run: uv build
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

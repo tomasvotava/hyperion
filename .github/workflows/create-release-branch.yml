@@ -56,7 +56,7 @@ jobs:
       - name: Get Next Version
         id: check_version
         run: |
-          VERSION=$(poetry run cz bump --get-next 2>&1) || VERSION="fail"
+          VERSION=$(uv run --quiet cz bump --get-next 2>&1) || VERSION="fail"
 
           if [[ "$VERSION" == "fail" || "$VERSION" == *"error"* || "$VERSION" == *"Traceback"* || ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "version_found=false" >> "$GITHUB_OUTPUT"
@@ -69,7 +69,7 @@ jobs:
       - name: Run Commitizen Bump
         if: steps.check_version.outputs.version_found == 'true'
         run: |
-          poetry run cz bump --yes
+          uv run cz bump --yes
 
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@v8

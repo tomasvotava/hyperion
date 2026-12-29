@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Check DDD layering contracts
-        run: poetry run lint-imports
+        run: uv run lint-imports
 
   build:
     runs-on: ubuntu-latest
@@ -29,16 +29,12 @@ jobs:
         name: Checkout
         with:
           lfs: true
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
       - uses: astral-sh/setup-uv@v10.4.2
         with:
+          python-version: "3.13"
           enable-cache: false
-      - name: Install poetry
-        run: uv tool install poetry
       - name: Build sdist + wheel
-        run: poetry build
+        run: uv build
       - uses: actions/upload-artifact@v7
         with:
           name: dist

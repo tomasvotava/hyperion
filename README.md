@@ -34,7 +34,7 @@ configuration, not code.
 ```bash
 pip install 'hyperion-sdk[catalog]'
 # or
-poetry add 'hyperion-sdk[catalog]'
+uv add 'hyperion-sdk[catalog]'
 ```
 
 As of `1.0.0` the default install is a slim **lite core**; heavy backends are
@@ -82,18 +82,17 @@ and follows the [Diataxis](https://diataxis.fr/) structure:
 
 ## Development
 
-Hyperion uses [Poetry](https://python-poetry.org/):
+Hyperion uses [uv](https://docs.astral.sh/uv/):
 
 ```bash
 git clone https://github.com/tomasvotava/hyperion.git
 cd hyperion
-poetry install
-poetry run pre-commit install
+uv sync --all-extras
+uvx pre-commit install
 
-poetry run pytest                  # run tests
-poetry run pre-commit run -a       # ruff + mypy + hooks
-poetry install --with docs         # docs toolchain
-poetry run mkdocs serve            # preview the docs site locally
+uv run pytest                      # run tests
+uvx pre-commit run -a              # ruff + mypy + hooks
+uv run --group docs mkdocs serve   # preview the docs site locally
 ```
 
 The project uses [ruff](https://github.com/astral-sh/ruff) (linting),
