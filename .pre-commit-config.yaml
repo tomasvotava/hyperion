@@ -23,12 +23,12 @@ repos:
     hooks:
       - id: mypy
         name: "mypy"
-        entry: uv run mypy hyperion tests
+        entry: uv run mypy src tests
         pass_filenames: false
         language: system
       - id: ruff
         name: "ruff"
-        entry: uv run ruff check --fix hyperion tests
+        entry: uv run ruff check --fix src tests
         pass_filenames: false
         language: system
   - repo: https://github.com/Yelp/detect-secrets
