@@ -16,6 +16,7 @@ from typing import IO, TYPE_CHECKING, Any, BinaryIO, ClassVar, Generic, TypeAlia
 from uuid import uuid4
 
 from hyperion.adapters.serialization.avro import AvroSerializer, AvroStreamWriter
+from hyperion.asyncutils import TaskPool
 from hyperion.dateutils import (
     TimeResolution,
     TimeResolutionUnit,
@@ -788,23 +789,11 @@ class AssetRepartitioner(Generic[RepartitionableAsset]):
             await self._run_blocking(self._finalize_partitions)
             logger.info("Finished creating partitioned avro files.")
 
-            slots = asyncio.Semaphore(_MAX_CONCURRENT_UPLOADS)
-            failure: Exception | None = None
-            try:
-                async with asyncio.TaskGroup() as uploads:
-                    for entry in self._partitions.values():
-                        # Acquired here, not in the task: some storages' ``put_async`` never suspends, so
-                        # this is the only point where a failure or cancellation can stop further uploads.
-                        await slots.acquire()
-                        uploads.create_task(self._upload_partition(entry, slots))
-            except ExceptionGroup as group:
-                failure = group.exceptions[0]
-            # Raised outside the handler so the error keeps its own cause and context.
-            if failure is not None:
-                raise failure
+            async with TaskPool(limit=_MAX_CONCURRENT_UPLOADS) as pool:
+                for entry in self._partitions.values():
+                    await pool.spawn(self._upload_partition(entry))
 
-    async def _upload_partition(self, entry: _PartitionEntry[RepartitionableAsset], slots: asyncio.Semaphore) -> None:
-        """Upload one partition file, then release the slot its caller acquired."""
+    async def _upload_partition(self, entry: _PartitionEntry[RepartitionableAsset]) -> None:
         try:
             logger.info("Uploading partitioned avro file.", asset=entry.asset, path=entry.path.as_posix())
             with entry.path.open("rb") as file:
@@ -813,7 +802,4 @@ class AssetRepartitioner(Generic[RepartitionableAsset]):
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 raise
-            # TaskGroup ignores cancelled children, so this partition would go missing silently.
             raise CatalogError(f"Upload of {entry.asset!r} was cancelled by the storage.") from error
-        finally:
-            slots.release()

@@ -30,6 +30,18 @@ complete. Sections accumulate here per wave.
   into a `tempfile.SpooledTemporaryFile` that stays in memory below the
   threshold and rolls over to disk transparently during write.
 
+### Wave 2 — source pipeline
+
+#### Breaking
+
+- **asyncutils**: `AsyncTaskQueue` is replaced by `TaskPool` (closes #196).
+  Use `TaskPool(limit=n)` and `pool.spawn(coro)` instead of
+  `AsyncTaskQueue(maxsize=n)` and `queue.add_task(coro)`. A new task starts as
+  soon as one slot is free, and the first failure cancels the other tasks.
+- **sources**: a failed upload now cancels the other uploads and stops the
+  source. If the source itself fails, uploads in progress still finish. A
+  negative `HYPERION_STORAGE_MAX_CONCURRENCY` raises `ValueError`.
+
 ## Upgrade guide — DDD ports/adapters refactor
 
 The next major release finishes the ports/adapters (DDD) layout. It is a

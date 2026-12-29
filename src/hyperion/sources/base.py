@@ -3,7 +3,8 @@
 import abc
 import asyncio
 import datetime
-from collections.abc import AsyncIterator, Awaitable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Iterable
+from contextlib import aclosing, nullcontext
 from dataclasses import dataclass
 from typing import Any, ClassVar, TypeAlias, cast
 
@@ -12,7 +13,7 @@ from aws_lambda_typing.events import EventBridgeEvent, SQSEvent
 
 from hyperion.adapters.queue.filesystem import FileQueue
 from hyperion.adapters.queue.sqs import SQSQueue
-from hyperion.asyncutils import AsyncTaskQueue, get_loop
+from hyperion.asyncutils import TaskPool, get_loop, iter_async
 from hyperion.catalog.catalog import Catalog
 from hyperion.config import source_config, storage_config
 from hyperion.domain.assets import DataLakeAsset
@@ -68,23 +69,16 @@ class Source(abc.ABC):
     ) -> None:
         source = cls(catalog)
         result = source.run(start_date=start_date, end_date=end_date, params=params)
-        async with AsyncTaskQueue[None](maxsize=storage_config.max_concurrency) as queue:
-            if isinstance(result, AsyncIterator):
-                async for asset in result:
-                    logger.info("Processing asset retrieved from source.", asset=asset.asset)
-                    await queue.add_task(
-                        source.catalog.store_asset_async(
-                            asset.asset, asset.data, notify=notify, schema_path=asset.schema_path
-                        )
+        assets = result if isinstance(result, AsyncIterator) else iter_async(await result)
+        closing_assets = aclosing(assets) if isinstance(assets, AsyncGenerator) else nullcontext()
+        async with TaskPool(limit=storage_config.max_concurrency) as pool, closing_assets:
+            async for asset in assets:
+                logger.info("Processing asset retrieved from source.", asset=asset.asset)
+                await pool.spawn(
+                    source.catalog.store_asset_async(
+                        asset.asset, asset.data, notify=notify, schema_path=asset.schema_path
                     )
-            else:
-                for asset in await result:
-                    logger.info("Processing asset retrieved from source.", asset=asset.asset)
-                    await queue.add_task(
-                        source.catalog.store_asset_async(
-                            asset.asset, asset.data, notify=notify, schema_path=asset.schema_path
-                        )
-                    )
+                )
 
     @classmethod
     def handle_aws_lambda_event(
