@@ -13,8 +13,8 @@ they never appear in the published reference. (griffe analyses statically and
 never executes the PEP-562 ``__getattr__`` shims anyway; the allow-list is the
 single source of truth for "what is v1.0 public".)
 
-Lives outside ``hyperion/`` and ``tests/`` so it is not covered by the
-pre-commit ``mypy hyperion tests`` / ``ruff check hyperion tests`` hooks.
+Lives outside ``src/`` and ``tests/`` so it is not covered by the
+pre-commit ``mypy src tests`` / ``ruff check src tests`` hooks.
 """
 
 from pathlib import Path
