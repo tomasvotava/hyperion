@@ -88,10 +88,10 @@ Hyperion uses [uv](https://docs.astral.sh/uv/):
 git clone https://github.com/tomasvotava/hyperion.git
 cd hyperion
 uv sync --all-extras
-uvx pre-commit install
+uv run pre-commit install
 
 uv run pytest                      # run tests
-uvx pre-commit run -a              # ruff + mypy + hooks
+uv run pre-commit run -a           # ruff + mypy + hooks
 uv run --group docs mkdocs serve   # preview the docs site locally
 ```
 

@@ -6,7 +6,7 @@
 2. Create a feature branch: `git checkout -b feature/my-feature`
 3. Make your changes
 4. Run tests: `uv run --all-extras pytest`
-5. Run pre-commit hooks: `uvx pre-commit run -a`
+5. Run pre-commit hooks: `uv run pre-commit run -a`
 6. Commit your changes using [Conventional Commits](https://www.conventionalcommits.org/)
 7. Push to your branch: `git push origin feature/my-feature`
 8. Create a Pull Request

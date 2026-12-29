@@ -72,6 +72,7 @@ dev = [
     "mypy-boto3>=1.38.0,<2",
     "mypy-boto3-s3>=1.38.0,<2",
     "import-linter>=2.0,<3",
+    "pre-commit>=4.7.0,<5",
 ]
 docs = [
     "mkdocs>=1.6,<2",

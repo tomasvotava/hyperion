@@ -25,4 +25,4 @@ jobs:
         with:
           python-version: "${{matrix.python-version}}"
       - name: Run pre-commit
-        run: uvx pre-commit run -a
+        run: uv run pre-commit run -a
